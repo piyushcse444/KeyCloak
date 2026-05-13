@@ -1,0 +1,914 @@
+================================================================================
+       KEYCLOAK — FULL ENTERPRISE SETUP + SSL TROUBLESHOOTING GUIDE
+       SBI Architecture Mimic on Kali Linux | Personal Lab
+================================================================================
+
+AUTHOR NOTE:
+  Your production setup at SBI:
+    - RHEL App Server → Keycloak 26.2.5
+    - Oracle DB       → Schema named "keycloak"
+    - Load Balancer   → Port 8443 (SSL termination)
+    - Desktop clients → Connect to Load Balancer at 8443
+    - SSL Cert        → CSR created with OpenSSL, signed by org CA
+    - PROBLEM         → App breaks after attaching the cert
+
+  This guide mimics that setup on Kali Linux and helps you:
+    1. Install and configure everything
+    2. Understand the SSL flow
+    3. Find and fix your cert issue
+    4. Know every command you'll ever need
+
+
+================================================================================
+  SECTION 1 — YOUR PRODUCTION ARCHITECTURE (Visual Diagram)
+================================================================================
+
+  [Desktop / Browser]
+        |
+        | HTTPS :8443
+        v
+  [Load Balancer]  ← SSL terminates HERE (your org cert lives here)
+        |
+        | HTTP :8080  OR  HTTPS :8443  (depends on config)
+        v
+  [RHEL App Server — Keycloak]
+        |
+        | JDBC
+        v
+  [Oracle DB — schema: keycloak]
+
+  KEY CONCEPT:
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │  If SSL terminates at the Load Balancer → Keycloak must know it's       │
+  │  sitting behind a proxy. This is controlled by:                         │
+  │                                                                         │
+  │    proxy=edge          ← LB handles SSL, talks HTTP to Keycloak         │
+  │    proxy=reencrypt     ← LB handles SSL, talks HTTPS to Keycloak        │
+  │    proxy=passthrough   ← LB passes raw TCP, Keycloak handles SSL        │
+  │                                                                         │
+  │  WRONG proxy setting = app breaks even with a valid cert.               │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+
+================================================================================
+  SECTION 2 — KALI LINUX SETUP (Mimicking RHEL)
+================================================================================
+
+  Kali is Debian-based. RHEL is RPM-based.
+  Commands differ slightly but Keycloak behavior is IDENTICAL.
+
+  ── 2.1 INSTALL JAVA ──────────────────────────────────────────────────────
+
+  # Check if Java is installed
+  java -version
+
+  # Install OpenJDK 21 (Keycloak 26 needs Java 21+)
+  sudo apt update
+  sudo apt install openjdk-21-jdk -y
+
+  # Verify
+  java -version
+  # Expected: openjdk version "21.x.x"
+
+  # Set JAVA_HOME (add to ~/.bashrc)
+  export JAVA_HOME=/usr/lib/jvm/java-21-openjdk-amd64
+  export PATH=$JAVA_HOME/bin:$PATH
+  source ~/.bashrc
+
+  ── 2.2 INSTALL KEYCLOAK ──────────────────────────────────────────────────
+
+  # Download
+  wget https://github.com/keycloak/keycloak/releases/download/26.2.5/keycloak-26.2.5.tar.gz
+
+  # Extract
+  tar -xzf keycloak-26.2.5.tar.gz
+  cd keycloak-26.2.5
+
+  # Quick test (dev mode, no SSL, no DB)
+  bin/kc.sh start-dev
+  # Open browser: http://localhost:8080
+  # First time: create admin user
+
+  ── 2.3 INSTALL POSTGRESQL (mimicking Oracle) ─────────────────────────────
+
+  # NOTE: Kali doesn't have Oracle. PostgreSQL mimics it close enough
+  # for testing SSL issues. Schema behavior is the same.
+
+  sudo apt install postgresql postgresql-contrib -y
+
+  # Start PostgreSQL
+  sudo systemctl start postgresql
+  sudo systemctl enable postgresql
+
+  # Create DB and user (mimicking your Oracle "keycloak" schema)
+  sudo -u postgres psql
+
+    -- Inside psql:
+    CREATE DATABASE keycloak;
+    CREATE USER keycloak WITH ENCRYPTED PASSWORD 'keycloak123';
+    GRANT ALL PRIVILEGES ON DATABASE keycloak TO keycloak;
+    \c keycloak
+    GRANT ALL ON SCHEMA public TO keycloak;
+    \q
+
+  ── 2.4 CONFIGURE keycloak.conf ───────────────────────────────────────────
+
+  nano keycloak-26.2.5/conf/keycloak.conf
+
+  # Paste this config:
+  ─────────────────────────────────────────────────
+  # Database
+  db=postgres
+  db-username=keycloak
+  db-password=keycloak123
+  db-url=jdbc:postgresql://localhost/keycloak
+
+  # Hostname (use your laptop IP or localhost)
+  hostname=localhost
+  hostname-strict=false
+  hostname-strict-https=false
+
+  # HTTP
+  http-enabled=true
+  http-port=8080
+
+  # HTTPS
+  https-port=8443
+  https-certificate-file=/opt/keycloak/certs/server.crt
+  https-certificate-key-file=/opt/keycloak/certs/server.key
+
+  # Proxy setting — CRITICAL (explained in Section 4)
+  proxy=edge
+
+  # Logging
+  log-level=INFO
+  ─────────────────────────────────────────────────
+
+
+================================================================================
+  SECTION 3 — SSL CERTIFICATE SETUP (OpenSSL — Full Flow)
+================================================================================
+
+  This mirrors EXACTLY what was done at SBI.
+
+  ── 3.1 DIRECTORY SETUP ───────────────────────────────────────────────────
+
+  sudo mkdir -p /opt/keycloak/certs
+  cd /opt/keycloak/certs
+
+  ── 3.2 GENERATE PRIVATE KEY ──────────────────────────────────────────────
+
+  # Generate RSA 2048-bit private key
+  openssl genrsa -out server.key 2048
+
+  # OR stronger 4096-bit (recommended for banks)
+  openssl genrsa -out server.key 4096
+
+  # View the key (just to verify it exists)
+  openssl rsa -in server.key -check
+  # Expected: RSA key ok
+
+  ── 3.3 CREATE CSR (Certificate Signing Request) ──────────────────────────
+
+  # THIS is what you sent to your org CA
+  openssl req -new -key server.key -out server.csr
+
+  # It will ask you to fill in:
+  #   Country Name (2 letter): IN
+  #   State:                   Maharashtra
+  #   Locality:                Mumbai
+  #   Organization:            State Bank of India
+  #   Organizational Unit:     IT Department
+  #   Common Name (CN):        auth.sbi.co.in   ← MUST match your hostname!
+  #   Email:                   (optional)
+
+  # IMPORTANT: CN or SAN must match the Load Balancer hostname
+  # If desktop connects to lb.sbi.co.in:8443 → CN must be lb.sbi.co.in
+
+  # View what's inside the CSR
+  openssl req -text -noout -in server.csr
+
+  ── 3.4 SELF-SIGNED CERT (for lab testing on Kali) ────────────────────────
+
+  # Your org gave you a real cert. For Kali lab, create self-signed:
+  openssl req -x509 -newkey rsa:2048 -keyout server.key -out server.crt \
+    -days 365 -nodes \
+    -subj "/C=IN/ST=Maharashtra/L=Mumbai/O=SBI-Lab/CN=localhost"
+
+  # For SAN (Subject Alternative Names) — modern browsers need this:
+  openssl req -x509 -newkey rsa:2048 -keyout server.key -out server.crt \
+    -days 365 -nodes \
+    -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+
+  ── 3.5 WHEN YOUR ORG SENDS BACK THE CERT ────────────────────────────────
+
+  # Org typically sends:
+  #   server.crt      ← your signed certificate
+  #   intermediate.crt ← intermediate CA cert  (SOMETIMES MISSING = your bug!)
+  #   root.crt        ← root CA cert
+
+  # You MUST create a full chain file:
+  cat server.crt intermediate.crt root.crt > fullchain.crt
+
+  # Then in keycloak.conf:
+  https-certificate-file=/opt/keycloak/certs/fullchain.crt
+  https-certificate-key-file=/opt/keycloak/certs/server.key
+
+  ── 3.6 VERIFY CERT MATCHES PRIVATE KEY ───────────────────────────────────
+
+  # MOST COMMON MISTAKE — cert and key don't match (e.g. regenerated key)
+  # These two outputs MUST be identical:
+
+  openssl x509 -noout -modulus -in server.crt | openssl md5
+  openssl rsa  -noout -modulus -in server.key | openssl md5
+
+  # If they differ → cert and key are mismatched → app will break
+
+  ── 3.7 INSPECT YOUR CERTIFICATE ──────────────────────────────────────────
+
+  # Full details of cert
+  openssl x509 -in server.crt -text -noout
+
+  # Just validity dates
+  openssl x509 -in server.crt -noout -dates
+
+  # Just CN / subject
+  openssl x509 -in server.crt -noout -subject
+
+  # Just issuer
+  openssl x509 -in server.crt -noout -issuer
+
+  # Check SAN (Subject Alternative Names)
+  openssl x509 -in server.crt -noout -ext subjectAltName
+
+  ── 3.8 CONVERT CERT FORMATS ──────────────────────────────────────────────
+
+  # PEM to PKCS12 (Java keystore format)
+  openssl pkcs12 -export \
+    -in server.crt \
+    -inkey server.key \
+    -out server.p12 \
+    -name keycloak \
+    -CAfile intermediate.crt \
+    -caname intermediate
+
+  # PKCS12 to JKS (older Java keystore)
+  keytool -importkeystore \
+    -deststorepass changeit \
+    -destkeypass changeit \
+    -destkeystore server.jks \
+    -srckeystore server.p12 \
+    -srcstoretype PKCS12 \
+    -srcstorepass changeit \
+    -alias keycloak
+
+  # View JKS contents
+  keytool -list -v -keystore server.jks
+
+  # View PKCS12 contents
+  openssl pkcs12 -info -in server.p12
+
+  ── 3.9 SET CORRECT FILE PERMISSIONS ──────────────────────────────────────
+
+  # Keycloak process must be able to read these files
+  chmod 600 /opt/keycloak/certs/server.key
+  chmod 644 /opt/keycloak/certs/server.crt
+  chown -R keycloak:keycloak /opt/keycloak/certs/
+
+
+================================================================================
+  SECTION 4 — THE PROXY SETTING (Most Likely Root Cause at SBI)
+================================================================================
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │  Your architecture: Desktop → LB (8443 HTTPS) → Keycloak               │
+  │                                                                         │
+  │  The Load Balancer MUST forward these headers to Keycloak:              │
+  │    X-Forwarded-For:   client's real IP                                  │
+  │    X-Forwarded-Proto: https                                             │
+  │    X-Forwarded-Host:  original hostname                                 │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+  ── 4.1 PROXY MODES EXPLAINED ─────────────────────────────────────────────
+
+  proxy=edge
+    - LB terminates SSL (has the cert)
+    - LB → Keycloak on HTTP (port 8080)
+    - Keycloak trusts X-Forwarded-* headers from LB
+    - USE THIS if your LB decrypts and forwards plain HTTP
+
+  proxy=reencrypt
+    - LB terminates SSL (has the cert)
+    - LB → Keycloak on HTTPS (port 8443)
+    - Both LB and Keycloak have SSL certs
+    - USE THIS if both LB and KC have their own certs
+
+  proxy=passthrough
+    - LB does NOT decrypt SSL (raw TCP passthrough)
+    - Keycloak handles all SSL itself
+    - Only Keycloak has the cert
+    - USE THIS if cert is only on Keycloak, not LB
+
+  proxy=none  (default)
+    - No proxy at all
+    - Direct connection to Keycloak
+    - Keycloak handles everything itself
+
+  ── 4.2 FOR YOUR SBI SETUP ────────────────────────────────────────────────
+
+  SCENARIO A: Cert is on Load Balancer, LB sends HTTP to Keycloak
+    conf/keycloak.conf:
+      proxy=edge
+      http-enabled=true
+      http-port=8080
+      # No https settings needed in Keycloak itself
+
+  SCENARIO B: Cert is on both LB AND Keycloak (most likely your setup)
+    conf/keycloak.conf:
+      proxy=reencrypt
+      https-port=8443
+      https-certificate-file=.../fullchain.crt
+      https-certificate-key-file=.../server.key
+
+  SCENARIO C: Cert is only on Keycloak, LB just forwards TCP
+    conf/keycloak.conf:
+      proxy=passthrough
+      https-port=8443
+      https-certificate-file=.../fullchain.crt
+      https-certificate-key-file=.../server.key
+
+
+================================================================================
+  SECTION 5 — WHY YOUR APP BREAKS (All Possible Causes)
+================================================================================
+
+  ── CAUSE 1: Certificate chain is incomplete ─────────────────────────────
+
+  SYMPTOM: Browser shows "certificate not trusted" or Keycloak won't start
+  FIX:
+    cat server.crt intermediate.crt root.crt > fullchain.crt
+    # Use fullchain.crt in keycloak.conf
+
+  ── CAUSE 2: Cert and private key don't match ─────────────────────────────
+
+  SYMPTOM: Keycloak throws "key does not match certificate" error on startup
+  CHECK:
+    openssl x509 -noout -modulus -in server.crt | openssl md5
+    openssl rsa  -noout -modulus -in server.key | openssl md5
+    # These must be IDENTICAL
+  FIX: Regenerate CSR using the original server.key (don't create a new key)
+
+  ── CAUSE 3: Wrong proxy setting ──────────────────────────────────────────
+
+  SYMPTOM: App loads but redirects to wrong URL, or redirect_uri errors in OAuth
+  CHECK: How does your LB connect to Keycloak?
+  FIX: Set correct proxy= value (see Section 4)
+
+  ── CAUSE 4: CN / SAN mismatch ────────────────────────────────────────────
+
+  SYMPTOM: SSL_ERROR_BAD_CERT_DOMAIN in browser
+  CHECK:
+    openssl x509 -in server.crt -noout -subject
+    openssl x509 -in server.crt -noout -ext subjectAltName
+    # CN and SAN must match the hostname users type in browser
+  FIX: Reissue CSR with correct CN and SAN entries
+
+  ── CAUSE 5: hostname in keycloak.conf is wrong ───────────────────────────
+
+  SYMPTOM: Redirect loops, wrong URLs in tokens
+  CHECK: conf/keycloak.conf
+    hostname=auth.sbi.co.in   ← must match what LB exposes to users
+  FIX:
+    hostname=<exact hostname users see in browser>
+    hostname-strict=false   ← add this for debugging
+
+  ── CAUSE 6: http-enabled=false but LB sends HTTP ─────────────────────────
+
+  SYMPTOM: Connection refused from LB to Keycloak
+  FIX: Add http-enabled=true if using proxy=edge
+
+  ── CAUSE 7: Certificate is expired ──────────────────────────────────────
+
+  CHECK:
+    openssl x509 -in server.crt -noout -dates
+    # notBefore and notAfter dates
+
+  ── CAUSE 8: File permissions on cert/key ─────────────────────────────────
+
+  SYMPTOM: Keycloak starts but throws "permission denied" reading cert
+  FIX:
+    chmod 600 server.key
+    chmod 644 server.crt
+    chown keycloak:keycloak server.key server.crt
+
+  ── CAUSE 9: Wrong cert format (PEM vs DER) ───────────────────────────────
+
+  CHECK if cert is PEM (text) or DER (binary):
+    file server.crt
+    # PEM: "PEM certificate"
+    # DER: "data"
+  
+  Convert DER to PEM if needed:
+    openssl x509 -inform DER -in server.crt -out server.pem
+
+
+================================================================================
+  SECTION 6 — TESTING AND DEBUGGING COMMANDS
+================================================================================
+
+  ── 6.1 TEST SSL CONNECTION ───────────────────────────────────────────────
+
+  # Test SSL handshake directly to Keycloak
+  openssl s_client -connect localhost:8443
+
+  # Test via Load Balancer
+  openssl s_client -connect your-lb-hostname:8443
+
+  # Show full cert chain
+  openssl s_client -connect localhost:8443 -showcerts
+
+  # Test with specific hostname (SNI)
+  openssl s_client -connect localhost:8443 -servername auth.sbi.co.in
+
+  # Check what cert the server is presenting
+  echo | openssl s_client -connect localhost:8443 2>/dev/null | \
+    openssl x509 -noout -subject -issuer -dates
+
+  ── 6.2 TEST HTTP/HTTPS RESPONSE ──────────────────────────────────────────
+
+  # Basic curl test (HTTP)
+  curl -v http://localhost:8080/realms/master
+
+  # HTTPS test (ignore self-signed cert errors)
+  curl -vk https://localhost:8443/realms/master
+
+  # HTTPS with your CA cert
+  curl -v --cacert /opt/keycloak/certs/root.crt https://localhost:8443/realms/master
+
+  # Check redirect behavior
+  curl -vkL https://localhost:8443/
+
+  # Check response headers
+  curl -I -vk https://localhost:8443/realms/master
+
+  ── 6.3 KEYCLOAK LOGS ─────────────────────────────────────────────────────
+
+  # Run in foreground (see all logs live)
+  bin/kc.sh start --verbose
+
+  # Run with debug logging
+  bin/kc.sh start --log-level=DEBUG
+
+  # If running as systemd service (RHEL)
+  journalctl -u keycloak -f
+
+  # Filter for SSL/TLS errors only
+  bin/kc.sh start 2>&1 | grep -i "ssl\|tls\|cert\|key\|error"
+
+  ── 6.4 VERIFY CERT CHAIN INTEGRITY ──────────────────────────────────────
+
+  # Verify cert is signed by your CA
+  openssl verify -CAfile root.crt server.crt
+
+  # Verify full chain
+  openssl verify -CAfile root.crt -untrusted intermediate.crt server.crt
+  # Expected: server.crt: OK
+
+  # Check if intermediate cert matches
+  openssl x509 -noout -issuer -in server.crt
+  openssl x509 -noout -subject -in intermediate.crt
+  # issuer of server.crt MUST equal subject of intermediate.crt
+
+  ── 6.5 PORT AND NETWORK CHECKS ──────────────────────────────────────────
+
+  # Check if Keycloak is listening on 8443
+  ss -tlnp | grep 8443
+  netstat -tlnp | grep 8443
+
+  # Check if port is blocked by firewall
+  sudo ufw status
+  sudo iptables -L -n | grep 8443
+
+  # Open port if blocked (Kali)
+  sudo ufw allow 8443/tcp
+
+  # Test port connectivity from another machine
+  nc -zv localhost 8443
+  telnet localhost 8443
+
+  ── 6.6 KEYCLOAK BUILD & START COMMANDS ──────────────────────────────────
+
+  # ALWAYS run build after changing keycloak.conf
+  bin/kc.sh build
+
+  # Start in dev mode (no SSL, quick testing)
+  bin/kc.sh start-dev
+
+  # Start in production mode
+  bin/kc.sh start
+
+  # Start with custom config file
+  bin/kc.sh start --config-file=/path/to/custom.conf
+
+  # Start and override specific setting
+  bin/kc.sh start --proxy=edge --hostname=localhost
+
+  # Check current configuration
+  bin/kc.sh show-config
+
+  ── 6.7 KCADM (Admin CLI) COMMANDS ───────────────────────────────────────
+
+  # Login to admin CLI (HTTP)
+  bin/kcadm.sh config credentials \
+    --server http://localhost:8080 \
+    --realm master \
+    --user admin \
+    --password admin
+
+  # Login via HTTPS (ignore SSL for self-signed)
+  bin/kcadm.sh config credentials \
+    --server https://localhost:8443 \
+    --realm master \
+    --user admin \
+    --password admin \
+    --truststore /opt/keycloak/certs/server.p12 \
+    --truststorepass changeit
+
+  # List realms
+  bin/kcadm.sh get realms
+
+  # Create a realm
+  bin/kcadm.sh create realms -s realm=sbi-test -s enabled=true
+
+  # List users in a realm
+  bin/kcadm.sh get users -r sbi-test
+
+  # Create a user
+  bin/kcadm.sh create users -r sbi-test \
+    -s username=testuser \
+    -s enabled=true
+
+  # Set user password
+  bin/kcadm.sh set-password -r sbi-test \
+    --username testuser \
+    --new-password Test@1234
+
+
+================================================================================
+  SECTION 7 — STEP-BY-STEP: ATTACH CERT AND START (Correct Flow)
+================================================================================
+
+  Follow this EXACT sequence to avoid the cert issue:
+
+  STEP 1: Place certs in folder
+  ─────────────────────────────
+    mkdir -p /opt/keycloak/certs
+    cp server.crt     /opt/keycloak/certs/
+    cp server.key     /opt/keycloak/certs/
+    cp intermediate.crt /opt/keycloak/certs/   ← don't skip this!
+    cp root.crt       /opt/keycloak/certs/
+
+  STEP 2: Create fullchain
+  ─────────────────────────
+    cat /opt/keycloak/certs/server.crt \
+        /opt/keycloak/certs/intermediate.crt \
+        /opt/keycloak/certs/root.crt \
+      > /opt/keycloak/certs/fullchain.crt
+
+  STEP 3: Verify cert matches key
+  ─────────────────────────────────
+    openssl x509 -noout -modulus -in /opt/keycloak/certs/server.crt | openssl md5
+    openssl rsa  -noout -modulus -in /opt/keycloak/certs/server.key | openssl md5
+    # MUST be same hash
+
+  STEP 4: Set permissions
+  ─────────────────────────
+    chmod 600 /opt/keycloak/certs/server.key
+    chmod 644 /opt/keycloak/certs/*.crt
+
+  STEP 5: Edit keycloak.conf
+  ──────────────────────────
+    https-certificate-file=/opt/keycloak/certs/fullchain.crt
+    https-certificate-key-file=/opt/keycloak/certs/server.key
+    proxy=reencrypt   ← or edge depending on your LB setup
+
+  STEP 6: Build
+  ───────────────
+    bin/kc.sh build
+
+  STEP 7: Start with verbose logging
+  ────────────────────────────────────
+    bin/kc.sh start --verbose 2>&1 | tee /tmp/keycloak-start.log
+
+  STEP 8: Test SSL
+  ─────────────────
+    openssl s_client -connect localhost:8443
+    curl -vk https://localhost:8443/realms/master
+
+
+================================================================================
+  SECTION 8 — SYSTEMD SERVICE SETUP (RHEL / Kali)
+================================================================================
+
+  # Create service file
+  sudo nano /etc/systemd/system/keycloak.service
+
+  ─────────────────────────────────────────────────
+  [Unit]
+  Description=Keycloak Identity Provider
+  After=network.target postgresql.service
+
+  [Service]
+  User=keycloak
+  Group=keycloak
+  ExecStart=/opt/keycloak-26.2.5/bin/kc.sh start
+  ExecReload=/bin/kill -HUP $MAINPID
+  StandardOutput=journal
+  StandardError=journal
+  Restart=on-failure
+  RestartSec=10
+
+  [Install]
+  WantedBy=multi-user.target
+  ─────────────────────────────────────────────────
+
+  sudo systemctl daemon-reload
+  sudo systemctl enable keycloak
+  sudo systemctl start keycloak
+  sudo systemctl status keycloak
+  journalctl -u keycloak -f   ← live logs
+
+
+================================================================================
+  SECTION 9 — QUICK DIAGNOSIS CHECKLIST
+================================================================================
+
+  Run through this checklist when cert breaks your app:
+
+  [ ] 1. Cert and key modulus match?
+         openssl x509 -noout -modulus -in cert.crt | openssl md5
+         openssl rsa  -noout -modulus -in key.key  | openssl md5
+
+  [ ] 2. Full chain included (server + intermediate + root)?
+         cat server.crt intermediate.crt root.crt > fullchain.crt
+
+  [ ] 3. Cert not expired?
+         openssl x509 -in server.crt -noout -dates
+
+  [ ] 4. CN / SAN matches hostname users connect to?
+         openssl x509 -in server.crt -noout -subject
+         openssl x509 -in server.crt -noout -ext subjectAltName
+
+  [ ] 5. proxy= setting matches your LB architecture?
+         grep proxy conf/keycloak.conf
+
+  [ ] 6. hostname= matches your external URL?
+         grep hostname conf/keycloak.conf================================================================================
+                        KEYCLOAK 26.2.5 — SETUP GUIDE
+                         IAM / SSO | Apache License 2.0
+================================================================================
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  INSTALLATION STEPS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  [01] Install Java JDK 27
+       Keycloak runs on JVM — install OpenJDK first.
+       > sudo apt install openjdk-27-jdk
+
+  [02] Download Keycloak
+       Grab the tarball from GitHub releases.
+       > wget https://github.com/keycloak/keycloak/releases/download/26.2.5/keycloak-26.2.5.tar.gz
+
+  [03] Extract the archive
+       Unpack into your target directory.
+       > tar -xzf keycloak-26.2.5.tar.gz
+
+  [04] Start Keycloak
+       Use dev mode for local testing.
+       > cd keycloak-26.2.5/bin && ./kc.sh start-dev
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  FOLDER STRUCTURE
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  📁  bin/   [⭐ MOST IMPORTANT FOLDER — Start here]                         │
+│       Binaries & Scripts                                                    │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  Scripts inside bin/:                                                       │
+│                                                                             │
+│  1) kc.sh — Main Keycloak starting script                                   │
+│     > ./kc.sh start          → Production start                             │
+│     > ./kc.sh start-dev      → Dev mode (no HTTPS needed)                  │
+│     > ./kc.sh build          → Build after config/plugin changes            │
+│                                                                             │
+│  2) kcadm.sh — Admin CLI Tool                                               │
+│     Used for managing realms, users, clients & automation                   │
+│     > ./kcadm.sh config credentials                                         │
+│     NOTE: Enterprise admins heavily use this.                               │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  ⚙️  conf/   [Configuration Files]                                          │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  1) keycloak.conf — Main configuration file                                 │
+│     ----------------------------------------                               │
+│     db=postgres                                                             │
+│     db-url=jdbc:postgresql://...                                            │
+│     hostname=auth.example.com                                               │
+│     https-port=8443                                                         │
+│     proxy=edge                                                              │
+│                                                                             │
+│  2) cache-ispn.xml — Infinispan cache config                                │
+│     Used in:                                                                │
+│       - Clustering                                                          │
+│       - HA (High Availability) setups                                       │
+│       - Distributed cache                                                   │
+│     Important in enterprise load-balanced deployments.                      │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  📦  lib/   [Java Libraries & Dependencies]                                 │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  Contains:                                                                  │
+│    - Java JAR files                                                         │
+│    - Dependencies                                                           │
+│    - Internal modules                                                       │
+│    - Usually hundreds of .jar files (quarkus-*.jar, hibernate-*.jar, etc.)  │
+│                                                                             │
+│  Equivalent to:                                                             │
+│    - Python   → site-packages                                               │
+│    - Node.js  → node_modules                                                │
+│    - Java     → Maven dependencies                                          │
+│                                                                             │
+│  ⛔ WARNING:                                                                │
+│     DO NOT manually modify or delete JARs.                                  │
+│     Otherwise Keycloak BREAKS.                                              │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  🔌  providers/   [⭐ ENTERPRISE CRITICAL — Plugins & Extensions]           │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  providers/ = where you drop custom .jar plugin files                       │
+│                                                                             │
+│  Use cases:                                                                 │
+│    - Custom authentication flows                                            │
+│    - Custom OTP (One-Time Password)                                         │
+│    - Bank employee login integration                                        │
+│    - Custom SPI (Service Provider Interface)                                │
+│    - LDAP extensions                                                        │
+│    - Custom event listeners                                                 │
+│                                                                             │
+│  Example:                                                                   │
+│    providers/                                                               │
+│       custom-auth.jar    ← drop your plugin here                            │
+│                                                                             │
+│  After adding a plugin, run:                                                │
+│    > bin/kc.sh build     ← this loads the plugin                            │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  🎨  themes/   [UI Customization — Login Page Designs]                      │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  What you can customize:                                                    │
+│    - Login page layout                                                      │
+│    - Colors & logos                                                         │
+│    - CSS styles                                                             │
+│    - HTML templates                                                         │
+│    - Bank / company branding                                                │
+│    - Custom MFA page                                                        │
+│                                                                             │
+│  Built-in themes:                                                           │
+│    themes/                                                                  │
+│       base/       ← default base theme                                      │
+│       keycloak/   ← default keycloak theme                                  │
+│                                                                             │
+│  Enterprise example:                                                        │
+│    - SBI logo + bank colors on the login page                               │
+│    - Custom styled MFA / OTP screens                                        │
+│                                                                             │
+│  NOTE: Enterprise companies customize this folder heavily.                  │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│  📄  LICENSE.txt   [Software License]                                       │
+├─────────────────────────────────────────────────────────────────────────────┤
+│                                                                             │
+│  Usually Apache License 2.0 or related OSS license.                        │
+│                                                                             │
+│  Tells you:                                                                 │
+│    - Legal usage rights                                                     │
+│    - Redistribution rights                                                  │
+│    - Open-source terms & attribution requirements                           │
+│                                                                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  QUICK REFERENCE — FOLDER SUMMARY
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Folder          Purpose                          Touch it?
+  ─────────────── ──────────────────────────────── ─────────────────────────
+  bin/            Scripts to start/manage KC       YES — run scripts from here
+  conf/           Main config (DB, host, proxy)    YES — edit keycloak.conf
+  lib/            Java JARs & internal modules     NO  — do not modify
+  providers/      Custom plugins (.jar files)      YES — drop plugins here
+  themes/         Login UI & branding              YES — customize freely
+  LICENSE.txt     Legal / open-source terms        READ ONLY
+
+
+================================================================================
+  keycloak v26.2.5 | quarkus-based | apache license 2.0 | IAM · SSO · OIDC
+================================================================================
+
+
+  [ ] 7. File permissions correct?
+         ls -la /opt/keycloak/certs/
+
+  [ ] 8. kc.sh build run after config change?
+         bin/kc.sh build
+
+  [ ] 9. Keycloak can actually read the cert files?
+         bin/kc.sh start --verbose 2>&1 | grep -i cert
+
+  [ ] 10. Cert chain verifies cleanly?
+          openssl verify -CAfile root.crt -untrusted intermediate.crt server.crt
+
+
+================================================================================
+  SECTION 10 — COMMON ERROR MESSAGES AND FIXES
+================================================================================
+
+  ERROR: "javax.net.ssl.SSLHandshakeException"
+  FIX:   Chain incomplete, or cert/key mismatch. Check Cause 1 & 2.
+
+  ERROR: "Unable to load TLS private key"
+  FIX:   Wrong path, or key is encrypted (needs passphrase). Use -nodes flag.
+
+  ERROR: "ERR_SSL_PROTOCOL_ERROR" in browser
+  FIX:   Keycloak not serving HTTPS. Check https-port and build was run.
+
+  ERROR: "ERR_SSL_VERSION_OR_CIPHER_MISMATCH"
+  FIX:   TLS version mismatch or cipher unsupported. Add:
+         https-protocols=TLSv1.3,TLSv1.2
+
+  ERROR: "redirect_uri mismatch" after login
+  FIX:   Wrong proxy= or hostname= setting. Keycloak is generating wrong URLs.
+
+  ERROR: "Invalid token issuer"
+  FIX:   hostname= doesn't match what the LB exposes. Align them.
+
+  ERROR: "Connection refused on 8443"
+  FIX:   kc.sh build not run, or https-port not set, or firewall blocking.
+
+  ERROR: "PKIX path building failed"
+  FIX:   Java doesn't trust your CA. Import root cert into Java truststore:
+         keytool -import -alias myCA -keystore $JAVA_HOME/lib/security/cacerts \
+           -file root.crt -storepass changeit -noprompt
+
+
+================================================================================
+  MOST LIKELY FIX FOR YOUR SBI ISSUE
+================================================================================
+
+  Based on your description (CSR via OpenSSL, cert from org, LB at 8443):
+
+  MOST PROBABLE CAUSE:  Incomplete certificate chain
+  ─────────────────────────────────────────────────────
+  Your org gave you server.crt but NOT intermediate.crt + root.crt
+  Keycloak can't build the trust chain → app breaks
+
+  FIX:
+    1. Contact your org CA and get intermediate + root certificates
+    2. cat server.crt intermediate.crt root.crt > fullchain.crt
+    3. Point keycloak.conf to fullchain.crt
+    4. Run bin/kc.sh build
+    5. Restart Keycloak
+
+  SECOND MOST PROBABLE:  Wrong proxy setting
+  ─────────────────────────────────────────────────────
+  If LB terminates SSL and talks HTTP to Keycloak:
+    proxy=edge + http-enabled=true in keycloak.conf
+
+  If LB terminates SSL and also Keycloak has SSL:
+    proxy=reencrypt + https settings in keycloak.conf
+
+
+================================================================================
+  keycloak v26.2.5 | enterprise ssl guide | kali linux lab setup
+================================================================================

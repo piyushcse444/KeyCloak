@@ -1,0 +1,16 @@
+1) apt-cache search package | grep specific_name
+2) tar -xzvf file.tar.gz -> (-x -> extract file) (-v -> verbose mode) (-f -> use file.tar file) (-z ->
+gzip decompression) 
+3) sudo apt remove package_name 
+4) sudo apt purge package_name -> remove package with configuration
+5) sudo apt autoremove -> remove all unused dependencies
+6) which java -> show installation path
+7) ls -a -> to show hidden file and folder
+8) source ~/.bashrc -> runs every time  a terminal loads 
+	->  ~ -> home directory - in kali -> /home/kali
+        	eg:- cd ~/Desktop -> pwd -> /home/kali/Desktop 
+	-> . -> hidden file
+	-> bashrc -> /home/kali has  a hidden file bashrc which execute in begining of each terminal session
+	-> source -> It's a built-in Bash command that means — "read this file and execute every line in it, right here, right now, in the current terminal session."
+	we can use . in place of source -> . ~/.bashrc
+
