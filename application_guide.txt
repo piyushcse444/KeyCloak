@@ -1,0 +1,107 @@
+1) ./kc.sh bootstrap-admin user  -> create admin credential
+2) bash kc.sh start-dev -> start keycloak in dev mode
+3) create a custom relm -> FTI
+4) create a new user (piyush) -> set a password
+5) http://localhost:8080/realms/FTI/account -> to manage above user
+6)      Object		Meaning
+	Realm		Security boundary
+	Client		Application using keycloak
+	User		Human/service account
+	Role		Permission
+	Token		Proof of authentication
+	Identity Provider	Login source
+7) client :- 
+  	Option	        Meaning
+	Client ID	app name
+	Protocol	OIDC usually  -> OpenID Connect
+	Access Type	public/confidential
+	Root URL	app URL
+   client type :-
+		public -> no secret -> used for browser and mobile app
+		Confidential Client -> has secret -> use for backend
+   Client Authentication:
+			If ON:
+			      confidential client
+   			      Secret generated.
+   Standard Flow Means:
+			browser login flow -> usually on
+   Direct Access Grants:
+                        username/password API login -> on
+   Service Accounts: 
+			machine login -> app to app auth -> microservice
+   Valid Redirect URI:
+			where user redirect after login
+   Web Origins  CORS:
+		     *
+8) Token Generation:-
+		endpoint -> /realms/<realm>/protocol/openid-connect/token
+   Generate Token :-
+			curl -X POST \
+http://localhost:8080/realms/FTI/protocol/openid-connect/token \
+-d "client_id=login-app" \
+-d "client_secret=SECRET" \
+-d "grant_type=client_credentials"\
+-d "scope=openid" 
+
+  
+   Response :-
+		{
+  			"access_token":"eyJ...",
+  			"refresh_token":"eyJ...",
+  			"expires_in":300
+		}
+9) introspection -> keycloak verifies the token
+	curl -X POST \
+http://localhost:8080/realms/FTI/protocol/openid-connect/token/introspect \
+-d "client_id=SCF-token" \
+-d "client_secret=SECRET" \
+-d "token=YOUR_ACCESS_TOKEN"
+
+response :
+
+reject -> {
+             active = false
+          }
+accept -> {
+                
+    "exp": 1779822195,
+    "iat": 1779821895,
+    "jti": "trrtcc:960d28af-7825-41c3-8a8a-f316dc40b7b4",
+    "iss": "http://localhost:8080/realms/FTI",
+    "aud": "account",
+    "sub": "a2eecd08-a670-4398-aac6-90fb9d4c79d3",
+    "typ": "Bearer",
+    "azp": "SCF-token",
+    "acr": "1",
+    "allowed-origins": [
+        "/*"
+    ],
+    "realm_access": {
+        "roles": [
+            "default-roles-fti",
+            "offline_access",
+            "uma_authorization"
+        ]
+    },
+    "resource_access": {
+        "account": {
+            "roles": [
+                "manage-account",
+                "manage-account-links",
+                "view-profile"
+            ]
+        }
+    },
+    "scope": "email profile",
+    "email_verified": false,
+    "preferred_username": "service-account-scf-token",
+    "client_id": "SCF-token",
+    "username": "service-account-scf-token",
+    "token_type": "Bearer",
+    "active": true
+ 		,
+ 		
+		
+ 		
+}
+                 
